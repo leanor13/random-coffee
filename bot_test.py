@@ -5,11 +5,18 @@ import os
 
 DB_FILE = 'coffee_db.json'
 
+# Pair-matching weights. The hierarchy must hold:
+# repeat (REPEAT_PENALTY) >> same team (SAME_TEAM_PENALTY) >> randomness (TIE_BREAK_JITTER).
+# So the bot first avoids repeats, then prefers cross-team pairs, then shuffles ties evenly.
+REPEAT_PENALTY = 1000
+SAME_TEAM_PENALTY = 10
+TIE_BREAK_JITTER = 0.1
+
 if os.path.exists(DB_FILE):
     with open(DB_FILE, 'r', encoding='utf-8') as f:
         db = json.load(f)
 else:
-    print(f"Ошибка: Файл {DB_FILE} не найден!")
+    print(f"Error: file {DB_FILE} not found!")
     exit()
 
 def get_pair_key(u1, u2):
@@ -18,54 +25,93 @@ def get_pair_key(u1, u2):
 def get_trio_key(u1, u2, u3):
     return "--".join(sorted([u1, u2, u3]))
 
+def optimal_matching(players, cost_of):
+    """Minimum total-cost perfect matching for an even-sized list of people.
+
+    Exact bitmask DP: O(2^n * n). For team-sized groups (tens of people) it runs
+    instantly and always finds the global optimum, unlike greedy matching.
+    Returns (total_cost, list_of_pairs).
+    """
+    n = len(players)
+    # Compute every pair cost once (incl. the random jitter) so the DP sees a stable matrix.
+    cost = [[0.0] * n for _ in range(n)]
+    for i, j in itertools.combinations(range(n), 2):
+        cost[i][j] = cost[j][i] = cost_of(players[i], players[j])
+
+    full_mask = (1 << n) - 1
+    memo = {}
+
+    def solve(mask):
+        if mask == full_mask:
+            return 0.0, []
+        if mask in memo:
+            return memo[mask]
+        # Take the first free person and try every partner for them.
+        i = 0
+        while mask & (1 << i):
+            i += 1
+        best_cost = float('inf')
+        best_pairs = []
+        for j in range(i + 1, n):
+            if mask & (1 << j):
+                continue
+            sub_cost, sub_pairs = solve(mask | (1 << i) | (1 << j))
+            total = cost[i][j] + sub_cost
+            if total < best_cost:
+                best_cost = total
+                best_pairs = [(players[i], players[j])] + sub_pairs
+        memo[mask] = (best_cost, best_pairs)
+        return memo[mask]
+
+    return solve(0)
+
 def match_logic(active_players, db_data):
     players = active_players.copy()
     history = db_data.get('history', {})
     trio_history = db_data.get('trio_history', {})
     participants_info = db_data.get('participants', {})
-    
-    random.shuffle(players)
-    final_pairs = []
+
+    def pair_cost(u1, u2):
+        # Priority ladder: avoid repeats first (squared, so repeats spread evenly
+        # across people), then prefer cross-team pairs, then randomness for variety.
+        met = history.get(get_pair_key(u1, u2), 0)
+        same_team = participants_info.get(u1) == participants_info.get(u2)
+        return (met * met * REPEAT_PENALTY
+                + (SAME_TEAM_PENALTY if same_team else 0)
+                + random.random() * TIE_BREAK_JITTER)
+
     trio = []
 
-    # 1. Smart trio selection
+    # Odd number of participants: jointly pick the trio AND the optimal matching of
+    # the rest by trying every possible trio. The trio is scored by the same rules:
+    # how many times these three already gathered + how many times they met pairwise.
     if len(players) % 2 != 0 and len(players) >= 3:
-        all_possible_trios = list(itertools.combinations(players, 3))
-        min_count = float('inf')
-        best_trios = []
-        
-        for t in all_possible_trios:
-            key = get_trio_key(t[0], t[1], t[2])
-            count = trio_history.get(key, 0)
-            
-            if count < min_count:
-                min_count = count
-                best_trios = [t]
-            elif count == min_count:
-                best_trios.append(t)
-        
-        selected_trio = random.choice(best_trios)
-        trio = list(selected_trio)
-        
-        for p in trio:
-            players.remove(p)
-            
-        trio_key = get_trio_key(trio[0], trio[1], trio[2])
+        best_total = float('inf')
+        best_trio = None
+        best_pairs = []
+        for candidate in itertools.combinations(players, 3):
+            rest = [p for p in players if p not in candidate]
+            trio_key = get_trio_key(*candidate)
+            trio_cost = trio_history.get(trio_key, 0) * REPEAT_PENALTY
+            trio_cost += sum(
+                history.get(get_pair_key(a, b), 0) * REPEAT_PENALTY
+                for a, b in itertools.combinations(candidate, 2)
+            )
+            trio_cost += random.random() * TIE_BREAK_JITTER
+            rest_cost, rest_pairs = optimal_matching(rest, pair_cost)
+            total = trio_cost + rest_cost
+            if total < best_total:
+                best_total = total
+                best_trio = list(candidate)
+                best_pairs = rest_pairs
+        trio = best_trio
+        final_pairs = best_pairs
+        trio_key = get_trio_key(*trio)
         trio_history[trio_key] = trio_history.get(trio_key, 0) + 1
+    else:
+        _, final_pairs = optimal_matching(players, pair_cost)
 
-    # 2. Greedy pair selection (Кросс-командный)
-    while len(players) > 1:
-        u1 = players.pop(0)
-        u1_team = participants_info[u1]
-        
-        u2 = min(players, key=lambda x: (
-            0 if participants_info[x] != u1_team else 1, 
-            history.get(get_pair_key(u1, x), 0)
-        ))
-        
-        players.remove(u2)
-        final_pairs.append((u1, u2))
-        
+    for u1, u2 in final_pairs:
         key = get_pair_key(u1, u2)
         history[key] = history.get(key, 0) + 1
 
@@ -73,15 +119,15 @@ def match_logic(active_players, db_data):
     db_data['trio_history'] = trio_history
     return final_pairs, trio, db_data
 
-# --- ПОШАГОВЫЙ ЗАПРОС УЧАСТНИКОВ ---
+# --- STEP-BY-STEP PARTICIPANT SURVEY ---
 while True:
     active_this_week = []
     inactive_this_week = []
-    
-    print("\n=== Отметьте участников этой недели ===")
+
+    print("\n=== Mark this week's participants ===")
     for user in db["participants"].keys():
         while True:
-            ans = input(f"Участвует ли {user}? [y/n/q]: ").strip().lower()
+            ans = input(f"Is {user} joining? [y/n/q]: ").strip().lower()
             if ans == 'y':
                 active_this_week.append(user)
                 break
@@ -89,45 +135,45 @@ while True:
                 inactive_this_week.append(user)
                 break
             elif ans == 'q':
-                print("Запуск отменен.")
+                print("Run cancelled.")
                 exit()
             else:
-                print("Пожалуйста, введите 'y' (да), 'n' (нет) или 'q' (выход).")
-                
-    print("\n--- ПРОБНЫЕ СПИСКИ ---")
-    print(f"✅ Участвуют ({len(active_this_week)}): {', '.join(active_this_week) if active_this_week else 'Никто'}")
-    print(f"❌ Пропускают ({len(inactive_this_week)}): {', '.join(inactive_this_week) if inactive_this_week else 'Никто'}")
-    
+                print("Please enter 'y' (yes), 'n' (no) or 'q' (quit).")
+
+    print("\n--- DRAFT LISTS ---")
+    print(f"✅ Joining ({len(active_this_week)}): {', '.join(active_this_week) if active_this_week else 'Nobody'}")
+    print(f"❌ Skipping ({len(inactive_this_week)}): {', '.join(inactive_this_week) if inactive_this_week else 'Nobody'}")
+
     while True:
-        confirm = input("\nВсе верно? (y - сгенерировать пары / n - начать опрос заново): ").strip().lower()
+        confirm = input("\nAll correct? (y - generate pairs / n - restart survey): ").strip().lower()
         if confirm in ['y', 'n']:
             break
-        print("Пожалуйста, введите 'y' или 'n'.")
-        
+        print("Please enter 'y' or 'n'.")
+
     if confirm == 'y':
         if len(active_this_week) < 2:
-            print("\n❌ Ошибка: для матчинга нужно минимум 2 человека. Запуск отменен.")
+            print("\n❌ Error: matching needs at least 2 people. Run cancelled.")
             exit()
         break
     else:
-        print("\n🔄 Сбрасываем списки. Начинаем опрос заново...\n")
+        print("\n🔄 Resetting lists. Restarting the survey...\n")
 
-# --- ГЕНЕРАЦИЯ И СОХРАНЕНИЕ ---
+# --- GENERATION AND SAVING ---
 pairs, trio, updated_db = match_logic(active_this_week, db)
 
 with open(DB_FILE, 'w', encoding='utf-8') as f:
     json.dump(updated_db, f, indent=4, ensure_ascii=False)
 
-# --- ВЫВОД ДЛЯ MATTERMOST ---
+# --- MATTERMOST OUTPUT ---
 print("\n" + "="*40 + "\n")
-print("☕ **Пары на Random Coffee сгенерированы!** Ищите себя:\n")
+print("☕ **Random Coffee pairs are generated!** Find yourself:\n")
 
 for u1, u2 in pairs:
     leader, member = random.sample([u1, u2], 2)
-    print(f"🔹 {leader}, ты организатор! Напиши {member} и предложи время.")
-    
+    print(f"🔹 {leader}, you're the organizer! Message {member} and suggest a time.")
+
 if trio:
     leader, member1, member2 = random.sample(trio, 3)
-    print(f"🔸 ТРОЙКА! {leader}, ты организатор! Напиши {member1} и {member2}.")
+    print(f"🔸 TRIO! {leader}, you're the organizer! Message {member1} and {member2}.")
 
-print("\nВсем отличного кофе и хорошей недели! 🚀")
+print("\nHave a great coffee and a great week, everyone! 🚀")
