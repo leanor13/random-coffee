@@ -9,18 +9,8 @@ if os.path.exists(DB_FILE):
     with open(DB_FILE, 'r', encoding='utf-8') as f:
         db = json.load(f)
 else:
-    db = {
-        "participants": [
-            "@1", 
-            "@2", 
-            "@3", 
-            "@4", 
-            "@5", 
-            "@6"
-        ],
-        "history": {},
-        "trio_history": {} 
-    }
+    print(f"Ошибка: Файл {DB_FILE} не найден!")
+    exit()
 
 def get_pair_key(u1, u2):
     return "--".join(sorted([u1, u2]))
@@ -28,10 +18,11 @@ def get_pair_key(u1, u2):
 def get_trio_key(u1, u2, u3):
     return "--".join(sorted([u1, u2, u3]))
 
-def match_logic(db_data):
-    players = db_data['participants'].copy()
+def match_logic(active_players, db_data):
+    players = active_players.copy()
     history = db_data.get('history', {})
     trio_history = db_data.get('trio_history', {})
+    participants_info = db_data.get('participants', {})
     
     random.shuffle(players)
     final_pairs = []
@@ -62,12 +53,17 @@ def match_logic(db_data):
         trio_key = get_trio_key(trio[0], trio[1], trio[2])
         trio_history[trio_key] = trio_history.get(trio_key, 0) + 1
 
-    # 2. Greedy pair selection
+    # 2. Greedy pair selection (Кросс-командный)
     while len(players) > 1:
         u1 = players.pop(0)
-        u2 = min(players, key=lambda x: history.get(get_pair_key(u1, x), 0))
-        players.remove(u2)
+        u1_team = participants_info[u1]
         
+        u2 = min(players, key=lambda x: (
+            0 if participants_info[x] != u1_team else 1, 
+            history.get(get_pair_key(u1, x), 0)
+        ))
+        
+        players.remove(u2)
         final_pairs.append((u1, u2))
         
         key = get_pair_key(u1, u2)
@@ -77,14 +73,53 @@ def match_logic(db_data):
     db_data['trio_history'] = trio_history
     return final_pairs, trio, db_data
 
-# pair generation for a week
-pairs, trio, updated_db = match_logic(db)
+# --- ПОШАГОВЫЙ ЗАПРОС УЧАСТНИКОВ ---
+while True:
+    active_this_week = []
+    inactive_this_week = []
+    
+    print("\n=== Отметьте участников этой недели ===")
+    for user in db["participants"].keys():
+        while True:
+            ans = input(f"Участвует ли {user}? [y/n/q]: ").strip().lower()
+            if ans == 'y':
+                active_this_week.append(user)
+                break
+            elif ans == 'n':
+                inactive_this_week.append(user)
+                break
+            elif ans == 'q':
+                print("Запуск отменен.")
+                exit()
+            else:
+                print("Пожалуйста, введите 'y' (да), 'n' (нет) или 'q' (выход).")
+                
+    print("\n--- ПРОБНЫЕ СПИСКИ ---")
+    print(f"✅ Участвуют ({len(active_this_week)}): {', '.join(active_this_week) if active_this_week else 'Никто'}")
+    print(f"❌ Пропускают ({len(inactive_this_week)}): {', '.join(inactive_this_week) if inactive_this_week else 'Никто'}")
+    
+    while True:
+        confirm = input("\nВсе верно? (y - сгенерировать пары / n - начать опрос заново): ").strip().lower()
+        if confirm in ['y', 'n']:
+            break
+        print("Пожалуйста, введите 'y' или 'n'.")
+        
+    if confirm == 'y':
+        if len(active_this_week) < 2:
+            print("\n❌ Ошибка: для матчинга нужно минимум 2 человека. Запуск отменен.")
+            exit()
+        break
+    else:
+        print("\n🔄 Сбрасываем списки. Начинаем опрос заново...\n")
 
-# saving history
+# --- ГЕНЕРАЦИЯ И СОХРАНЕНИЕ ---
+pairs, trio, updated_db = match_logic(active_this_week, db)
+
 with open(DB_FILE, 'w', encoding='utf-8') as f:
     json.dump(updated_db, f, indent=4, ensure_ascii=False)
 
-# text for mattermost
+# --- ВЫВОД ДЛЯ MATTERMOST ---
+print("\n" + "="*40 + "\n")
 print("☕ **Пары на Random Coffee сгенерированы!** Ищите себя:\n")
 
 for u1, u2 in pairs:
